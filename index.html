@@ -11,9 +11,9 @@
     <p>I like to <a href = "https://github.com/mayukhdeb">make the things</a> that I wish existed.</p>
   </p>
 
-    <center>
-      <img src = "mind.png" width = "60%">
-    </center>
+    <div style="position:relative;width:100%;padding-bottom:42%;">
+      <canvas id="gol-canvas" style="position:absolute;top:0;left:0;width:100%;height:100%;display:block;"></canvas>
+    </div>
   
     <p>This year, I've joined Google DeepMind to work on video perception.</p>
 
@@ -33,11 +33,178 @@
       <li>X: <a href = "https://twitter.com/mayukh091">@mayukh091</a></li>
       <li>Github: <a href = "https://github.com/mayukhdeb">@mayukhdeb</a></li>
     </ul>
-
     <center>
       <img src = "mayukh.png" width = "60%">
       <br>
       credit: <a href="https://www.violynnewang.com">Ruolin Wang</a>
     </center>
+  <script>
+(function () {
+  const canvas = document.getElementById('gol-canvas');
+  const ctx = canvas.getContext('2d');
+
+  const CELL = 6;
+  const STEP_MS = 80;
+  const BG  = '#fffff8';  // same background as the page
+  const INK = '17,17,34'; // same ink as the page (#112)
+  const PAD = 2;          // empty cells kept between patterns so they never interact
+
+  let GW = 0, GH = 0;
+  let grid = null, next = null, stars = null;
+  let lastStep = 0;
+
+  // Each pattern carries the bounding box it sweeps over a full cycle, which is
+  // taller than the phase drawn below — a spaceship bulges as it moves.
+  const pat = (w, h, c) => ({ w, h, c });
+
+  // Spaceships, all cruising at c/2 (two cells every four generations). Same
+  // speed on separate rows, so they glide forever without ever meeting.
+  const LWSS = pat(7, 5, [[0,0],[3,0],[4,1],[0,2],[4,2],[1,3],[2,3],[3,3],[4,3]]);
+  const MWSS = pat(8, 7, [[2,0],[0,1],[4,1],[5,2],[0,3],[5,3],[1,4],[2,4],[3,4],[4,4],[5,4]]);
+  const HWSS = pat(9, 7, [[2,0],[3,0],[0,1],[5,1],[6,2],[0,3],[6,3],[1,4],[2,4],[3,4],[4,4],[5,4],[6,4]]);
+  const flip = p => pat(p.w, p.h, p.c.map(([x, y]) => [p.w - 1 - x, y])); // westbound
+
+  // Small oscillators standing in for stars. The two blinkers are the same
+  // shape half a period apart, so the field twinkles instead of pulsing in sync.
+  const BLINKER_H = pat(3, 3, [[0,1],[1,1],[2,1]]);
+  const BLINKER_V = pat(3, 3, [[1,0],[1,1],[1,2]]);
+  const TOAD      = pat(4, 4, [[1,1],[2,1],[3,1],[0,2],[1,2],[2,2]]);
+  const BEACON    = pat(4, 4, [[0,0],[1,0],[0,1],[1,1],[2,2],[3,2],[2,3],[3,3]]);
+
+  // Lanes are added top to bottom for as long as the canvas has room for them.
+  const FLEET = [
+    [HWSS, 1], [LWSS, -1], [MWSS, 1], [LWSS, 1], [HWSS, -1], [MWSS, -1], [LWSS, -1],
+  ];
+  const TWINKLE = [BLINKER_H, TOAD, BLINKER_V, BEACON, BLINKER_V, TOAD, BEACON, BLINKER_H];
+
+  // Scatter that is random-looking but identical on every load.
+  const rnd = n => ((n * 1103515245 + 12345) >>> 16 & 0xffff) / 0xffff;
+
+  function seed() {
+    grid.fill(0);
+    stars.fill(0);
+    if (GW < 24 || GH < 14) return;
+
+    const BAND = 3 + 2 * PAD; // rows a lane gap needs before a star can sit in it
+
+    function draw(p, ox, oy, isStar) {
+      for (const [dx, dy] of p.c) {
+        const x = (ox + dx) % GW, y = oy + dy;
+        if (y >= 0 && y < GH) grid[y * GW + x] = 1;
+      }
+      if (!isStar) return;
+      for (let y = oy; y < oy + p.h; y++)
+        for (let x = ox; x < ox + p.w; x++)
+          if (x < GW && y >= 0 && y < GH) stars[y * GW + x] = 1;
+    }
+
+    // As many lanes as fit while every gap between them still holds a star.
+    let lanes = 0, tall = 0;
+    while (lanes < FLEET.length) {
+      const h = tall + FLEET[lanes][0].h;
+      if (GH - h < BAND * (lanes + 2)) break;
+      tall = h; lanes++;
+    }
+    if (!lanes) { lanes = 1; tall = FLEET[0][0].h; }
+
+    const gap = (GH - tall) / (lanes + 1);
+    const perLane = Math.max(2, Math.min(5, Math.round(GW / 32)));
+    const perGap  = Math.max(2, Math.min(8, Math.round(GW / 20)));
+
+    // Ships first; each lane is a convoy sharing one heading, evenly spaced and
+    // offset from the lane above so the field never lines up into columns.
+    const gaps = [];
+    let cursor = 0, stacked = 0;
+    for (let i = 0; i < lanes; i++) {
+      const [p, dir] = FLEET[i];
+      const top = Math.round(gap * (i + 1) + stacked);
+      gaps.push([cursor, top - 1]);
+      const hull = dir > 0 ? p : flip(p);
+      for (let j = 0; j < perLane; j++)
+        draw(hull, Math.round((j + i * 0.41) / perLane * GW) % GW, top, false);
+      stacked += p.h;
+      cursor = top + p.h;
+    }
+    gaps.push([cursor, GH - 1]);
+
+    // Then stars, scattered through the clear bands the lanes left behind.
+    let k = 0;
+    for (const [r0, r1] of gaps) {
+      const room = r1 - r0 + 1;
+      for (let j = 0; j < perGap; j++, k++) {
+        let p = TWINKLE[k % TWINKLE.length];
+        // A shallow band still gets a blinker rather than being left empty.
+        if (room < p.h + 2 * PAD) p = k & 1 ? BLINKER_V : BLINKER_H;
+        if (room < p.h + 2 * PAD) continue;
+        // Kept inside the middle half of its slot, so neighbours stay clear.
+        const x = Math.round((j + 0.25 + rnd(k) * 0.5) / perGap * GW);
+        const y = r0 + PAD + Math.floor(rnd(k + 97) * (room - p.h - 2 * PAD + 1));
+        draw(p, Math.min(GW - p.w, Math.max(0, x)), y, true);
+      }
+    }
+  }
+
+  // Toroidal step — edges wrap
+  function step() {
+    for (let y = 0; y < GH; y++) {
+      for (let x = 0; x < GW; x++) {
+        let n = 0;
+        for (let dy = -1; dy <= 1; dy++)
+          for (let dx = -1; dx <= 1; dx++)
+            if (dx | dy)
+              n += grid[((y + dy + GH) % GH) * GW + ((x + dx + GW) % GW)];
+        const c = grid[y * GW + x];
+        next[y * GW + x] = c ? (n === 2 || n === 3 ? 1 : 0) : (n === 3 ? 1 : 0);
+      }
+    }
+    const tmp = grid; grid = next; next = tmp;
+  }
+
+  function animate(ts) {
+    const dpr = window.devicePixelRatio || 1;
+    const lw = canvas.clientWidth;
+    const lh = canvas.clientHeight;
+
+    const newGW = Math.max(1, Math.floor(lw / CELL));
+    const newGH = Math.max(1, Math.floor(lh / CELL));
+    if (newGW !== GW || newGH !== GH) {
+      GW = newGW; GH = newGH;
+      grid  = new Uint8Array(GW * GH);
+      next  = new Uint8Array(GW * GH);
+      stars = new Uint8Array(GW * GH);
+      seed();
+    }
+
+    if (canvas.width !== Math.round(lw * dpr) || canvas.height !== Math.round(lh * dpr)) {
+      canvas.width  = Math.round(lw * dpr);
+      canvas.height = Math.round(lh * dpr);
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    if (ts - lastStep >= STEP_MS) { step(); lastStep = ts; }
+
+    const W = lw, H = lh;
+    ctx.fillStyle = BG;
+    ctx.fillRect(0, 0, W, H);
+    const cw = W / GW, ch = H / GH;
+
+    for (const isStar of [1, 0]) {
+      ctx.fillStyle = 'rgba(' + INK + (isStar ? ',0.3)' : ',0.55)');
+      for (let y = 0; y < GH; y++) {
+        const py = y * ch;
+        for (let x = 0; x < GW; x++) {
+          const i = y * GW + x;
+          if (grid[i] && stars[i] === isStar)
+            ctx.fillRect(x * cw + 0.5, py + 0.5, cw - 0.5, ch - 0.5);
+        }
+      }
+    }
+
+    requestAnimationFrame(animate);
+  }
+
+  requestAnimationFrame(animate);
+}());
+  </script>
   </body>
 </html>
