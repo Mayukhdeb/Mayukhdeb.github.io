@@ -43,11 +43,12 @@
   const canvas = document.getElementById('gol-canvas');
   const ctx = canvas.getContext('2d');
 
-  const CELL = 6;
+  const CELL = 5;
   const STEP_MS = 80;
   const BG  = '#fffff8';  // same background as the page
   const INK = '17,17,34'; // same ink as the page (#112)
   const PAD = 2;          // empty cells kept between patterns so they never interact
+  const BAND = 3 + 2 * PAD; // rows one band of stars needs to sit clear
 
   let GW = 0, GH = 0;
   let grid = null, next = null, stars = null;
@@ -57,12 +58,39 @@
   // taller than the phase drawn below — a spaceship bulges as it moves.
   const pat = (w, h, c) => ({ w, h, c });
 
-  // Spaceships, all cruising at c/2 (two cells every four generations). Same
-  // speed on separate rows, so they glide forever without ever meeting.
+  // Escorts — the three classic small spaceships, all cruising east at c/2
+  // (two cells every four generations).
   const LWSS = pat(7, 5, [[0,0],[3,0],[4,1],[0,2],[4,2],[1,3],[2,3],[3,3],[4,3]]);
   const MWSS = pat(8, 7, [[2,0],[0,1],[4,1],[5,2],[0,3],[5,3],[1,4],[2,4],[3,4],[4,4],[5,4]]);
   const HWSS = pat(9, 7, [[2,0],[3,0],[0,1],[5,1],[6,2],[0,3],[6,3],[1,4],[2,4],[3,4],[4,4],[5,4],[6,4]]);
-  const flip = p => pat(p.w, p.h, p.c.map(([x, y]) => [p.w - 1 - x, y])); // westbound
+
+  // The flagship: a 47-cell c/2 flotilla out of Golly's c2-orthogonal
+  // collection, mirrored to head east. It moves at exactly the escorts' speed,
+  // so the whole formation holds its shape forever.
+  const FLAGSHIP = pat(22, 14, [
+    [0,0],[3,0],[15,0],[18,0],[4,1],[19,1],[0,2],[4,2],[15,2],[19,2],
+    [1,3],[2,3],[3,3],[4,3],[16,3],[17,3],[18,3],[19,3],
+    [7,4],[9,4],[10,4],[7,5],[8,5],[9,5],[10,5],[11,5],[13,5],[6,6],[14,6],
+    [9,7],[10,7],[15,7],[16,7],[7,8],[10,8],[11,8],[12,8],[18,8],
+    [9,9],[19,9],[14,10],[19,10],[15,11],[16,11],[17,11],[18,11],[19,11],
+  ]);
+
+  // Escort stations, offset from the flagship's top-left corner, in pairs that
+  // are taken on or left behind together so the fleet stays balanced. Listed
+  // cheapest first: the middle rank rides alongside the flagship on its own rows
+  // and so costs no height at all, then the light screens above and below, then
+  // the heavier outriders. A small canvas keeps taking from the front of this
+  // list until it runs out of room.
+  const FORMATION = [
+    [[MWSS, -30,  0], [LWSS,  26,  1]],
+    [[LWSS, -14,  8], [MWSS,  42,  7]],
+    [[LWSS, -16, -7], [LWSS, -18, 16]],
+    [[LWSS,  28, -7], [LWSS,  30, 16]],
+    [[MWSS, -32, -9], [MWSS, -34, 16]],
+    [[MWSS,  44, -9], [HWSS,  46, 16]],
+    [[LWSS,  62, -7], [MWSS,  64, 16]],
+    [[HWSS, -48, -9], [LWSS, -48, 16]],
+  ];
 
   // Small oscillators standing in for stars. The two blinkers are the same
   // shape half a period apart, so the field twinkles instead of pulsing in sync.
@@ -70,12 +98,7 @@
   const BLINKER_V = pat(3, 3, [[1,0],[1,1],[1,2]]);
   const TOAD      = pat(4, 4, [[1,1],[2,1],[3,1],[0,2],[1,2],[2,2]]);
   const BEACON    = pat(4, 4, [[0,0],[1,0],[0,1],[1,1],[2,2],[3,2],[2,3],[3,3]]);
-
-  // Lanes are added top to bottom for as long as the canvas has room for them.
-  const FLEET = [
-    [HWSS, 1], [LWSS, -1], [MWSS, 1], [LWSS, 1], [HWSS, -1], [MWSS, -1], [LWSS, -1],
-  ];
-  const TWINKLE = [BLINKER_H, TOAD, BLINKER_V, BEACON, BLINKER_V, TOAD, BEACON, BLINKER_H];
+  const TWINKLE   = [BLINKER_H, TOAD, BLINKER_V, BEACON, BLINKER_V, TOAD, BEACON, BLINKER_H];
 
   // Scatter that is random-looking but identical on every load.
   const rnd = n => ((n * 1103515245 + 12345) >>> 16 & 0xffff) / 0xffff;
@@ -83,9 +106,7 @@
   function seed() {
     grid.fill(0);
     stars.fill(0);
-    if (GW < 24 || GH < 14) return;
-
-    const BAND = 3 + 2 * PAD; // rows a lane gap needs before a star can sit in it
+    if (GW < 24 || GH < 9) return;
 
     function draw(p, ox, oy, isStar) {
       for (const [dx, dy] of p.c) {
@@ -98,46 +119,64 @@
           if (x < GW && y >= 0 && y < GH) stars[y * GW + x] = 1;
     }
 
-    // As many lanes as fit while every gap between them still holds a star.
-    let lanes = 0, tall = 0;
-    while (lanes < FLEET.length) {
-      const h = tall + FLEET[lanes][0].h;
-      if (GH - h < BAND * (lanes + 2)) break;
-      tall = h; lanes++;
+    // Rows kept back for the stars, so a crowded canvas gives up its outermost
+    // escorts rather than its starfield. The flagship always gets its berth.
+    const lead = GH >= 18 ? FLAGSHIP : HWSS;
+    const budget = Math.max(lead.h, GH - 2 * BAND);
+
+    // Take on escort pairs for as long as the canvas can hold them. Any subset
+    // of the formation is safely spaced, so dropping the ones that no longer
+    // fit just thins the fleet out rather than breaking it.
+    const fleet = [[lead, 0, 0]];
+    let lo = 0, hi = lead.h - 1, x0 = 0, x1 = lead.w - 1;
+    if (lead === FLAGSHIP) {
+      for (const pair of FORMATION) {
+        let a = lo, b = hi, c = x0, d = x1;
+        for (const [p, dx, dy] of pair) {
+          a = Math.min(a, dy); b = Math.max(b, dy + p.h - 1);
+          c = Math.min(c, dx); d = Math.max(d, dx + p.w - 1);
+        }
+        // Needs rows we don't have, or would wrap around into its own tail.
+        if (b - a + 1 > budget || d - c + 1 > GW - 4) continue;
+        fleet.push(...pair); lo = a; hi = b; x0 = c; x1 = d;
+      }
     }
-    if (!lanes) { lanes = 1; tall = FLEET[0][0].h; }
 
-    const gap = (GH - tall) / (lanes + 1);
-    const perLane = Math.max(2, Math.min(5, Math.round(GW / 32)));
-    const perGap  = Math.max(2, Math.min(8, Math.round(GW / 20)));
+    // Centre the fleet, unless the rows left over would split into two bands too
+    // thin for a star — then push it off-centre so at least one band is usable.
+    const slack = GH - (hi - lo + 1);
+    const above = slack >= 2 * BAND || slack < BAND ? Math.round(slack / 2) : slack - BAND;
+    const top   = above - lo;
+    const left  = Math.round((GW - (x1 - x0 + 1)) / 2) - x0;
 
-    // Ships first; each lane is a convoy sharing one heading, evenly spaced and
-    // offset from the lane above so the field never lines up into columns.
-    const gaps = [];
-    let cursor = 0, stacked = 0;
-    for (let i = 0; i < lanes; i++) {
-      const [p, dir] = FLEET[i];
-      const top = Math.round(gap * (i + 1) + stacked);
-      gaps.push([cursor, top - 1]);
-      const hull = dir > 0 ? p : flip(p);
-      for (let j = 0; j < perLane; j++)
-        draw(hull, Math.round((j + i * 0.41) / perLane * GW) % GW, top, false);
-      stacked += p.h;
-      cursor = top + p.h;
+    // Every ship sweeps its whole row band forever, so those rows are spoken for.
+    const taken = [];
+    for (const [p, dx, dy] of fleet) {
+      draw(p, ((left + dx) % GW + GW) % GW, top + dy, false);
+      taken.push([top + dy, top + dy + p.h - 1]);
     }
-    gaps.push([cursor, GH - 1]);
 
-    // Then stars, scattered through the clear bands the lanes left behind.
+    // Whatever rows the fleet left over become the star bands.
+    taken.sort((a, b) => a[0] - b[0]);
+    const bands = [];
+    let cursor = 0;
+    for (const [r0, r1] of taken) {
+      if (r0 > cursor) bands.push([cursor, r0 - 1]);
+      cursor = Math.max(cursor, r1 + 1);
+    }
+    bands.push([cursor, GH - 1]);
+
+    const perBand = Math.max(2, Math.min(8, Math.round(GW / 20)));
     let k = 0;
-    for (const [r0, r1] of gaps) {
+    for (const [r0, r1] of bands) {
       const room = r1 - r0 + 1;
-      for (let j = 0; j < perGap; j++, k++) {
+      for (let j = 0; j < perBand; j++, k++) {
         let p = TWINKLE[k % TWINKLE.length];
         // A shallow band still gets a blinker rather than being left empty.
         if (room < p.h + 2 * PAD) p = k & 1 ? BLINKER_V : BLINKER_H;
         if (room < p.h + 2 * PAD) continue;
         // Kept inside the middle half of its slot, so neighbours stay clear.
-        const x = Math.round((j + 0.25 + rnd(k) * 0.5) / perGap * GW);
+        const x = Math.round((j + 0.25 + rnd(k) * 0.5) / perBand * GW);
         const y = r0 + PAD + Math.floor(rnd(k + 97) * (room - p.h - 2 * PAD + 1));
         draw(p, Math.min(GW - p.w, Math.max(0, x)), y, true);
       }
